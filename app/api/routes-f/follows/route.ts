@@ -3,6 +3,8 @@ import { sql } from "@vercel/postgres";
 import { z } from "zod";
 import { verifySession } from "@/lib/auth/verify-session";
 import { validateBody, validateQuery } from "@/app/api/routes-f/_lib/validate";
+import { insertActivityEvent } from "@/app/api/routes-f/activity/_lib/insert";
+import { invalidateFollowCaches } from "@/lib/cache/invalidation";
 
 const createFollowSchema = z.object({
   creator_id: z.string().uuid(),
@@ -46,7 +48,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 
   const { searchParams } = new URL(req.url);
   const queryResult = validateQuery(searchParams, listQuerySchema);
-  if (queryResult instanceof Response) {
+  if (queryResult instanceof NextResponse) {
     return queryResult;
   }
 
@@ -57,7 +59,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       ? await sql`
           SELECT u.id, u.username, u.avatar, u.bio, uf.created_at
           FROM user_follows uf
-          JOIN users u ON u.id = uf.followee_id
+          JOIN users u ON u.id = uf.followee_id AND u.deleted_at IS NULL
           WHERE uf.follower_id = ${session.userId}
             AND uf.created_at < (
               SELECT created_at
@@ -72,7 +74,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       : await sql`
           SELECT u.id, u.username, u.avatar, u.bio, uf.created_at
           FROM user_follows uf
-          JOIN users u ON u.id = uf.followee_id
+          JOIN users u ON u.id = uf.followee_id AND u.deleted_at IS NULL
           WHERE uf.follower_id = ${session.userId}
           ORDER BY uf.created_at DESC
           LIMIT ${limit}
@@ -114,7 +116,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
 
   const bodyResult = await validateBody(req, createFollowSchema);
-  if (bodyResult instanceof Response) {
+  if (bodyResult instanceof NextResponse) {
     return bodyResult;
   }
 
@@ -131,7 +133,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const { rows: creatorRows } = await sql`
       SELECT id, username, avatar, bio
       FROM users
-      WHERE id = ${creator_id}
+      WHERE id = ${creator_id} AND deleted_at IS NULL
       LIMIT 1
     `;
 
@@ -151,6 +153,18 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         { error: "Already following creator" },
         { status: 409 }
       );
+    }
+    await invalidateFollowCaches(session.userId, creator_id);
+
+    try {
+      await insertActivityEvent({
+        userId: creator_id,
+        type: "new_follower",
+        actorId: session.userId,
+        metadata: { source: "routes-f/follows" },
+      });
+    } catch (activityErr) {
+      console.error("[follows] activity event insert failed:", activityErr);
     }
 
     const followerCount = await getFollowerCount(creator_id);
